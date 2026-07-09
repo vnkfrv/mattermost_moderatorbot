@@ -171,6 +171,16 @@ class MagnitGPTProvider(AIProvider):
         self._temperature = float(os.getenv("MAGNIT_TEMPERATURE", "0"))
         self._max_tokens = int(os.getenv("MAGNIT_MAX_TOKENS", "1000"))
 
+        # MagnitGPT — reasoning-модель. По умолчанию глушим «размышления»
+        # (enable_thinking=false): для модерации нужен короткий однострочный
+        # вердикт, а не цепочка рассуждений — так быстрее и без риска, что
+        # рассуждения съедят лимит токенов. Значение проброса — через шлюз
+        # (chat_template_kwargs). Включить обратно: MAGNIT_ENABLE_THINKING=true.
+        self._enable_thinking = (
+            os.getenv("MAGNIT_ENABLE_THINKING", "false").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+
         if not self._api_url or not self._api_key:
             log.warning(
                 "MAGNIT_API_URL или MAGNIT_API_KEY не заданы — MagnitGPT работать не будет"
@@ -206,6 +216,8 @@ class MagnitGPTProvider(AIProvider):
             ],
             "temperature": self._temperature,
             "max_tokens": self._max_tokens,
+            # Проброс на шлюз LiteLLM: отключаем reasoning-режим модели.
+            "chat_template_kwargs": {"enable_thinking": self._enable_thinking},
         }
 
         log.debug("Запрос к MagnitGPT: URL=%s, модель=%s", self._api_url, self._model)
