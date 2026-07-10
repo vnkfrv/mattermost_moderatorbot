@@ -14,8 +14,9 @@ AIProvider.analyze(...) и про устройство конкретного AP
 
 import os
 import time
-import json
+import base64
 import logging
+import threading
 from abc import ABC, abstractmethod
 
 import requests
@@ -54,6 +55,15 @@ class AIProvider(ABC):
         СЫРОЙ текстовый ответ. Разбор ответа — задача вызывающего кода.
         """
         ...
+
+    def analyze_image(
+        self, system_prompt: str, image_bytes: bytes, mime_type: str = "image/png"
+    ) -> str:
+        """
+        Анализ изображения (vision). По умолчанию — не поддерживается;
+        провайдеры с мультимодальностью переопределяют метод.
+        """
+        raise AIProviderError("Провайдер не поддерживает анализ изображений")
 
 
 # -------------------------------------------------------------------
@@ -181,6 +191,14 @@ class MagnitGPTProvider(AIProvider):
             in ("1", "true", "yes", "on")
         )
 
+        # Анализ изображений (vision). Если модель шлюза не мультимодальна —
+        # выставить MAGNIT_VISION=false, тогда картинки не будут отправляться
+        # (и не будут удаляться из-за ошибок vision-запроса).
+        self._vision = (
+            os.getenv("MAGNIT_VISION", "true").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+
         if not self._api_url or not self._api_key:
             log.warning(
                 "MAGNIT_API_URL или MAGNIT_API_KEY не заданы — MagnitGPT работать не будет"
@@ -196,7 +214,12 @@ class MagnitGPTProvider(AIProvider):
         # Убираем None-значения, чтобы requests не пытался использовать пустой прокси.
         self._proxies = {k: v for k, v in self._proxies.items() if v}
 
-    def analyze(self, system_prompt: str, user_text: str) -> str:
+    def _chat_completion(self, messages: list, kind: str = "text") -> str:
+        """
+        Общий вызов chat/completions: собирает payload, шлёт запрос с
+        повторами, разбирает ответ. Используется и для текста, и для vision —
+        отличаются только messages. kind нужен лишь для понятного лога.
+        """
         if not self._api_url or not self._api_key:
             raise AIProviderError(
                 "MagnitGPT не настроен: проверьте переменные окружения "
@@ -207,20 +230,16 @@ class MagnitGPTProvider(AIProvider):
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
-
         payload = {
             "model": self._model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_text},
-            ],
+            "messages": messages,
             "temperature": self._temperature,
             "max_tokens": self._max_tokens,
             # Проброс на шлюз LiteLLM: отключаем reasoning-режим модели.
             "chat_template_kwargs": {"enable_thinking": self._enable_thinking},
         }
 
-        log.debug("Запрос к MagnitGPT: URL=%s, модель=%s", self._api_url, self._model)
+        log.debug("Запрос к MagnitGPT (%s): URL=%s, модель=%s", kind, self._api_url, self._model)
 
         try:
             response = _post_with_retries(
@@ -239,12 +258,44 @@ class MagnitGPTProvider(AIProvider):
             if resp is not None:
                 body = f" | код={resp.status_code}, тело={resp.text[:500]!r}"
             log.error(
-                "Ошибка запроса к MagnitGPT: %s | URL=%s%s",
-                type(e).__name__, self._api_url, body,
+                "Ошибка запроса к MagnitGPT (%s): %s | URL=%s%s",
+                kind, type(e).__name__, self._api_url, body,
             )
             raise AIProviderError(f"MagnitGPT недоступен: {e}") from e
 
         return _parse_openai_content(response)
+
+    def analyze(self, system_prompt: str, user_text: str) -> str:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+        return self._chat_completion(messages, kind="text")
+
+    def analyze_image(
+        self, system_prompt: str, image_bytes: bytes, mime_type: str = "image/png"
+    ) -> str:
+        if not self._vision:
+            raise AIProviderError("Анализ изображений отключён (MAGNIT_VISION=false)")
+        if not image_bytes:
+            raise AIProviderError("Пустое изображение")
+
+        # OpenAI-совместимый vision-формат: изображение как data-URI в base64.
+        mime = mime_type or "image/png"
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        data_uri = f"data:{mime};base64,{b64}"
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Проанализируй это изображение по правилам."},
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                ],
+            },
+        ]
+        return self._chat_completion(messages, kind="vision")
 
 
 # -------------------------------------------------------------------
@@ -359,6 +410,7 @@ def _new_rquid() -> str:
 # Фабрика провайдеров
 # -------------------------------------------------------------------
 _provider: AIProvider | None = None
+_provider_lock = threading.Lock()
 
 def create_provider() -> AIProvider:
     """
@@ -377,8 +429,10 @@ def create_provider() -> AIProvider:
     raise ValueError(f"Неизвестный AI_PROVIDER: '{name}'. Допустимо: 'magnit', 'gigachat'.")
 
 def get_provider() -> AIProvider:
-    """Ленивая инициализация singleton-провайдера."""
+    """Ленивая потокобезопасная инициализация singleton-провайдера."""
     global _provider
     if _provider is None:
-        _provider = create_provider()
+        with _provider_lock:
+            if _provider is None:  # повторная проверка под замком
+                _provider = create_provider()
     return _provider

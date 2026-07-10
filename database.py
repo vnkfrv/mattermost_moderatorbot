@@ -1,16 +1,34 @@
+import os
+import time
 import sqlite3
 import logging
+import threading
 from datetime import datetime
 
-DB_PATH = "moderation_log.db"
+DB_PATH = os.getenv("DB_PATH", "moderation_log.db")
+
+# Таймаут ожидания разблокировки БД (сек). Под конкурентными записями
+# SQLite блокирует файл; с timeout соединение подождёт вместо мгновенной
+# ошибки «database is locked».
+_DB_TIMEOUT = float(os.getenv("DB_TIMEOUT", "10"))
 
 log = logging.getLogger("michael-bot")
+
+
+def _connect() -> sqlite3.Connection:
+    """Единая точка подключения к БД (с общим таймаутом ожидания блокировки)."""
+    return sqlite3.connect(DB_PATH, timeout=_DB_TIMEOUT)
 
 
 def init_db():
     """Создаём БД и таблицы если не существуют."""
     try:
-        with sqlite3.connect(DB_PATH) as conn:
+        with _connect() as conn:
+            # WAL — параллельные чтения не блокируют запись и наоборот,
+            # что важно под нагрузкой (несколько сообщений в секунду).
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS moderation_log (
                     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,7 +77,7 @@ def log_deletion(
     """Записываем удалённое сообщение в лог."""
     created_at = datetime.now().isoformat(timespec="seconds")
     try:
-        with sqlite3.connect(DB_PATH) as conn:
+        with _connect() as conn:
             conn.execute(
                 """
                 INSERT INTO moderation_log
@@ -76,22 +94,45 @@ def log_deletion(
         log.exception("Не удалось записать удаление в БД (user=%s)", username)
 
 
+# ── Чёрный список доменов с кэшем в памяти ─────────────────────────
+# get_blocked_domains вызывается на каждое сообщение со ссылкой. Чтобы
+# не открывать БД каждый раз под нагрузкой — кэшируем результат на TTL.
+_DOMAIN_TTL = float(os.getenv("BLOCKED_DOMAINS_TTL", "60"))
+_domains_cache: set[str] | None = None
+_domains_ts: float = 0.0
+_domains_lock = threading.Lock()
+
+
 def get_blocked_domains() -> set[str]:
-    """Загружаем все заблокированные домены из БД."""
+    """Загружаем заблокированные домены (с кэшем на _DOMAIN_TTL секунд)."""
+    global _domains_cache, _domains_ts
+    now = time.time()
+
+    with _domains_lock:
+        if _domains_cache is not None and now - _domains_ts < _DOMAIN_TTL:
+            return _domains_cache
+
     try:
-        with sqlite3.connect(DB_PATH) as conn:
+        with _connect() as conn:
             rows = conn.execute("SELECT domain FROM blocked_domains").fetchall()
-        return {row[0] for row in rows}
+        result = {row[0] for row in rows}
     except Exception:
         log.exception("Не удалось загрузить чёрный список доменов")
-        return set()
+        # Отдаём то, что было в кэше (пусть устаревшее), иначе пустой набор.
+        return _domains_cache if _domains_cache is not None else set()
+
+    with _domains_lock:
+        _domains_cache = result
+        _domains_ts = now
+    return result
 
 
 def add_blocked_domain(domain: str, reason: str = "auto:safe_browsing"):
-    """Добавляем домен в чёрный список (если ещё нет)."""
+    """Добавляем домен в чёрный список (если ещё нет) и сбрасываем кэш."""
+    global _domains_cache
     created_at = datetime.now().isoformat(timespec="seconds")
     try:
-        with sqlite3.connect(DB_PATH) as conn:
+        with _connect() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO blocked_domains (domain, reason, created_at)
@@ -100,6 +141,9 @@ def add_blocked_domain(domain: str, reason: str = "auto:safe_browsing"):
                 (domain, reason, created_at),
             )
             conn.commit()
+        # Инвалидируем кэш, чтобы новый домен подхватился при следующей проверке.
+        with _domains_lock:
+            _domains_cache = None
         log.info("Домен добавлен в чёрный список: %s (%s)", domain, reason)
     except Exception:
         log.exception("Не удалось добавить домен в чёрный список: %s", domain)

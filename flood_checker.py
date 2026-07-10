@@ -42,6 +42,25 @@ _MAX_PER_USER = 50
 # user_id -> deque[(timestamp, normalized_text, post_id, channel_id)]
 _history: dict[str, deque] = defaultdict(lambda: deque(maxlen=_MAX_PER_USER))
 
+# Периодическая чистка «протухших» пользователей, чтобы словарь не рос
+# бесконечно за время долгой работы (один раз в _SWEEP_INTERVAL сек).
+_SWEEP_INTERVAL = 300
+_last_sweep = 0.0
+
+
+def _sweep(now: float) -> None:
+    """Удаляет пользователей, у которых вся история вышла за окно наблюдения."""
+    global _last_sweep
+    if now - _last_sweep < _SWEEP_INTERVAL:
+        return
+    _last_sweep = now
+    stale = [
+        uid for uid, dq in _history.items()
+        if not dq or now - dq[-1][0] > FLOOD_WINDOW_SEC
+    ]
+    for uid in stale:
+        _history.pop(uid, None)
+
 
 def _normalize(text: str) -> str:
     """Приводим текст к виду, устойчивому к мелким различиям."""
@@ -75,6 +94,7 @@ def check_flood(
     if not norm:
         return False, []
 
+    _sweep(now)
     dq = _history[user_id]
 
     # Чистим всё, что вышло за окно наблюдения.

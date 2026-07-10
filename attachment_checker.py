@@ -10,6 +10,9 @@ import openpyxl
 import xlrd
 from pptx import Presentation
 
+from ai_provider import AIProviderError
+from moderation import moderate_image
+
 if TYPE_CHECKING:
     from mattermostdriver import Driver
 
@@ -271,20 +274,31 @@ def _extract_text_from_document(file_bytes: bytes, extension: str) -> str:
     return ""
 
 
-def _analyze_image(file_bytes: bytes, filename: str) -> tuple[bool, str]:
+def _analyze_image(file_bytes: bytes, mime_type: str, filename: str) -> tuple[bool, str]:
     """
-    Анализ изображения через AI.
-    Сейчас — заглушка, возвращает False (не нарушение).
-    Заменить на реальный вызов нейронки когда будет выбрана.
+    Анализ изображения через vision-модель.
+    Возвращает (нарушение, причина).
 
-    Что должна делать нейронка:
-    - Проверить на наличие конфиденциальных данных (скриншоты документов, таблиц)
-    - Проверить на NSFW-контент
-    - Проверить на текст с нарушениями (скриншот переписки с матом)
+    Fail-open: при любой ошибке (vision не поддерживается, сеть, неразборчивый
+    ответ) считаем изображение допустимым и НЕ удаляем — чтобы бот не сносил
+    картинки из-за собственных сбоев.
     """
-    log.info("Анализ изображения: %s (%d байт) — заглушка", filename, len(file_bytes))
-    # TODO: реализовать когда будет выбрана нейронка
-    return False, ""
+    log.info("Анализ изображения: %s (%d байт, mime=%s)", filename, len(file_bytes), mime_type)
+    try:
+        should_delete, reasons, _cat = moderate_image(file_bytes, mime_type)
+        reason = ", ".join(reasons)
+        if should_delete:
+            log.info("Изображение %s нарушает правила: %s", filename, reason)
+        return should_delete, reason
+    except AIProviderError as e:
+        log.warning("Vision недоступен для %s (%s) — изображение пропущено", filename, e)
+        return False, ""
+    except ValueError as e:
+        log.warning("Не удалось разобрать вердикт по изображению %s: %s", filename, e)
+        return False, ""
+    except Exception:
+        log.exception("Ошибка анализа изображения %s — пропускаем", filename)
+        return False, ""
 
 
 async def check_attachments(
@@ -343,7 +357,10 @@ async def check_attachments(
                         log.info("Файл %s выдаёт себя за изображение, но это %s", filename, danger)
                         return True, f"Подозрительный файл (на самом деле {danger}): {filename}", "file"
 
-                    is_bad, reason = _analyze_image(file_bytes, filename)
+                    # Vision-запрос блокирующий → уводим в отдельный поток.
+                    is_bad, reason = await asyncio.to_thread(
+                        _analyze_image, file_bytes, mime_type, filename
+                    )
                     if is_bad:
                         return True, reason, "image"
                 continue
